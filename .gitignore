@@ -1,0 +1,12 @@
+# Competition data must not be redistributed (Kaggle rules, section 4b)
+*.csv
+*.jpg
+*.zip
+data/
+input/
+# Model weights / outputs
+*.pt
+*.pth
+.ipynb_checkpoints/
+__pycache__/
+.DS_Store
