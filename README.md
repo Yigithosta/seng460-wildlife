@@ -12,6 +12,10 @@
 - %15 stratified doğrulama; en iyi macro F1'deki ağırlıklar saklanır
 - Test tahmininde yatay çevirme TTA
 
+## Notebook'lar
+- `seng460_wildlife.ipynb` — v1: ConvNeXt-Tiny (ImageNet-1k), 288px, rastgele %15 doğrulama.
+- `seng460_wildlife_v2.ipynb` — v2: sahne grubu bazlı doğrulama (≈ görülmemiş kameralar), ConvNeXt-Tiny ImageNet-22k (timm), doğal 288×384 çözünürlük, Mixup/CutMix + TrivialAugment, drop path, katman bazlı LR, EMA, isteğe bağlı 5-fold ensemble. `tools/make_v2.py` ile üretilir.
+
 ## Çalıştırma (Kaggle)
 1. Notebook'u yarışmanın Code sekmesinde içe aktarın.
 2. `train.csv` dosyasını (ders sayfasından) dataset olarak ekleyin; notebook `/kaggle/input` altında kendisi bulur.

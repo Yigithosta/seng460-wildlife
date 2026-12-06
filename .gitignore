@@ -11,3 +11,6 @@ input/
 __pycache__/
 .DS_Store
 .venv/
+runs/
+outputs_v2/
+.vscode/
