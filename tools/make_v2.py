@@ -261,7 +261,7 @@ md("""
 - Confusion matrix'te en çok karışan sınıflara bakın (büyük ihtimalle iki ceylan türü).
 """)
 
-nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python (seng460)", "language": "python", "name": "seng460"},
+nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
       "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 5}
 for i, c in enumerate(nb["cells"]): c["id"] = f"v2c{i:02d}"
 out = Path(__file__).resolve().parent.parent / "seng460_wildlife_v2.ipynb"
