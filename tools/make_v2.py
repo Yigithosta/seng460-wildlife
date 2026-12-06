@@ -46,7 +46,7 @@ CFG = dict(
     model='convnext_tiny.fb_in22k_ft_in1k',
     img_size=(288, 384),     # (H, W) doğal boyut. Daha hızlı deneme için (224, 288)
     batch_size=32,
-    epochs=15,
+    epochs=12,               # tek fold denemesinde val F1 ~6. epoch'ta doydu
     lr=3e-4,                 # en üst katmanın LR'si; alt katmanlar layer_decay ile azalır
     layer_decay=0.85,      # alt katman LR = lr × 0.85^derinlik (en alt ≈ lr/10)
     weight_decay=0.05,
@@ -57,7 +57,7 @@ CFG = dict(
     ema_decay=0.998,
     n_groups=60,             # sahne (≈kamera) grubu sayısı
     n_folds=5,
-    folds_to_run=[0],        # hepsi için: [0, 1, 2, 3, 4]  (ensemble, süre ×5)
+    folds_to_run=[0, 1, 2, 3, 4],   # 5-fold ensemble; hızlı deneme için [0]
     seed=42,
     smoke=int(os.environ.get('SMOKE', '0')),
 )
@@ -245,18 +245,65 @@ ax[0].set_title('train loss'); ax[1].set_title('val macro F1 (EMA)'); ax[0].lege
 pd.DataFrame(confusion_matrix(y_val, p_val.argmax(1), labels=range(C)), index=CLASSES, columns=CLASSES)
 """)
 
-md("## 7. `submission.csv` (fold ortalaması)")
+md("""
+## 7. Sınıf eşiği ayarı (macro F1 için, özellikle Grant ceylanı)
+
+Model iki ceylan arasında kararsız kaldığında hep aynı tarafa kayabilir. Her sınıfın log-olasılığına küçük bir sabit (bias) ekleyip OOF tahminlerinde macro F1'i en yükselten değerleri arıyoruz.
+
+**Overfit kontrolü:** bias'lar 4 fold'un OOF'unda bulunup 5. fold'da ölçülür (iç içe CV). Sadece bu dürüst ölçümde kazanç varsa test tahminine uygulanır.
+""")
+code("""
+def tune_bias(logp, y, grid=np.arange(-1.0, 1.01, 0.05), rounds=3):
+    b = np.zeros(C)
+    for _ in range(rounds):
+        for c in range(C):
+            scores = []
+            for v in grid:
+                bb = b.copy(); bb[c] = v
+                scores.append(f1_score(y, (logp + bb).argmax(1), average='macro'))
+            b[c] = grid[int(np.argmax(scores))]
+    return b - b.mean()
+
+logp_all = np.log(np.clip(oof, 1e-8, 1))
+folds_done = [f for f in CFG['folds_to_run']]
+use_bias, bias = False, np.zeros(C)
+if len(folds_done) >= 2:
+    nested_pred = np.zeros(len(train_df), dtype=int)
+    for f in folds_done:
+        tr_m = mask & (train_df.fold.values != f); te_m = mask & (train_df.fold.values == f)
+        bf = tune_bias(logp_all[tr_m], train_df.y.values[tr_m])
+        nested_pred[te_m] = (logp_all[te_m] + bf).argmax(1)
+    f1_raw = macro_f1(y_val, p_val)
+    f1_nested = f1_score(y_val, nested_pred[mask], average='macro')
+    print(f'OOF macro F1  ayarsız: {f1_raw:.4f} | bias ile (iç içe CV, dürüst): {f1_nested:.4f}')
+    bias = tune_bias(logp_all[mask], y_val)
+    use_bias = f1_nested > f1_raw + 0.002
+    print(pd.Series(bias.round(2), index=CLASSES).to_string())
+    print('test tahminine uygulanacak mı:', use_bias)
+    if use_bias:
+        print(classification_report(y_val, nested_pred[mask], labels=range(C), target_names=CLASSES, digits=3, zero_division=0))
+else:
+    print('bias ayarı için en az 2 fold gerekir; atlandı')
+""")
+
+md("## 8. `submission.csv` (fold ortalaması)")
 code("""
 avg = np.mean(test_probs, axis=0)
-sub = sub_df[['id']].copy(); sub['label'] = [CLASSES[i] for i in avg.argmax(1)]
+sub = sub_df[['id']].copy()
+sub['label'] = [CLASSES[i] for i in avg.argmax(1)]
+sub.to_csv('submission_raw.csv', index=False)                      # bias'sız yedek
+if use_bias:
+    sub['label'] = [CLASSES[i] for i in (np.log(np.clip(avg, 1e-8, 1)) + bias).argmax(1)]
 sub.to_csv('submission.csv', index=False)
-json.dump(dict(cfg=CFG, val_macro_f1=float(macro_f1(y_val, p_val))), open(OUT / 'run_info.json', 'w'), indent=1, default=str)
+np.save(OUT / 'oof_probs.npy', oof)
+json.dump(dict(cfg=CFG, val_macro_f1=float(macro_f1(y_val, p_val)), bias=bias.tolist(), use_bias=bool(use_bias)),
+          open(OUT / 'run_info.json', 'w'), indent=1, default=str)
+print('değişen tahmin sayısı (bias):', int((pd.read_csv('submission_raw.csv').label != sub.label).sum()))
 print(sub.label.value_counts()); sub.head()
 """)
 
 md("""
 ## Sonraki adımlar
-- Tek fold iyi görünüyorsa `folds_to_run=[0,1,2,3,4]` ile 5-fold ensemble (en güvenilir kazanç).
 - Kaggle skorunu doğrulama skoruyla karşılaştırın: yakınsa bu doğrulamaya güvenebilirsiniz.
 - Confusion matrix'te en çok karışan sınıflara bakın (büyük ihtimalle iki ceylan türü).
 """)
