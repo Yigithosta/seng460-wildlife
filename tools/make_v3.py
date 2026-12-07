@@ -9,27 +9,21 @@ def code(s): cells.append({"cell_type": "code", "metadata": {}, "execution_count
 md("""
 # SENG 460 – Wildlife Camera-Trap Classification · v3
 
-v2 (ConvNeXt-Tiny, 288×384, 5-fold) doğrulama macro F1 **0.877**; en zayıf sınıf Grant ceylanı (F1 0.75, recall 0.69).
-v3'teki değişiklikler, ceylanları ayıran küçük detayları (arka/kuyruk üstü beyaz bölge, yan şerit, boynuz) yakalamak için:
-
-- **ConvNeXt-Small** (ImageNet-22k): Tiny'nin yaklaşık 2 katı kapasite
-- **384×512** çözünürlük (görüntüler 1.33× büyütülür): uzaktaki hayvanlarda daha fazla piksel
-- **İki GPU** (T4 x2) DataParallel ile kullanılır
-- Doğrulama düzeni v2 ile aynı (aynı sahne grupları ve fold'lar), yani skorlar doğrudan karşılaştırılabilir
-
-v2'den devralınanlar:
+**v2:** ConvNeXt-Tiny, 288×384, 5-fold. Doğrulama macro F1 **0.877**, Kaggle public **0.825**. Aradaki fark, test kameralarının eğitimdekilerden daha farklı olduğunu gösteriyor. v3'ün hedefi bu farkı kapatmak.
 
 | Değişiklik | Neden |
 |---|---|
-| **Sahne grubu bazlı doğrulama** (StratifiedGroupKFold) | Test yeni kameralardan geliyor; doğrulama da görülmemiş sahnelerden olmalı, yoksa ezber fark edilmez |
-| **ConvNeXt-Tiny ImageNet-22k** ağırlıkları (timm) | 14M görüntüyle önceden eğitilmiş, yeni ortamlara daha iyi genelleşir |
-| **Doğal çözünürlük 288×384** | Görüntüler zaten 384×288; küçültme/kırpma ile ceylan detayları kaybolmasın |
-| **Mixup / CutMix** + **TrivialAugment** | Modeli arka plan yerine hayvana odaklar |
-| **Drop path** + **katman bazlı LR azaltma** | Önceden öğrenilmiş bilgiyi korur, overfit'i azaltır |
-| **EMA** ağırlıklar | Daha kararlı, daha iyi genelleyen model |
-| **K-fold ensemble** (isteğe bağlı) | Fold modellerinin ortalaması: daha yüksek ve daha güvenilir skor |
+| **ConvNeXt-Base, CLIP (LAION-2B) ön eğitimi** | 2 milyar internet görüntüsüyle eğitilmiş modeller yeni ortamlara (kamera, ışık, arka plan) ImageNet modellerinden çok daha iyi genelleşir |
+| **384×512 çözünürlük** | Model 384px'te eğitilmiş; ceylanları ayıran küçük detaylar (kuyruk üstü beyaz bölge, yan şerit, boynuz) uzaktaki hayvanlarda kaybolmasın |
+| **Dengeli test ataması** | Kurallara göre test setinde her sınıftan tam 300 görüntü var. Tahminler bu dağılıma zorlanır (en olası dengeli atama). Fayda OOF'ta dürüstçe ölçülür |
+| **Test üzerinde self-training (pseudo-label)** | 1. aşamanın en emin olduğu test tahminleri eğitime eklenir; model yeni kameraların arka planlarına uyum sağlar. Elle etiketleme yok, tamamen otomatik |
+| **İki GPU** (DataParallel) | Kaggle T4 x2'nin ikisi de kullanılır |
 
-Kaggle'da: Accelerator = GPU, Internet = On, `train.csv` dataset olarak eklenmiş olmalı. Kendi bilgisayarında: veri `data/` klasöründe.
+Doğrulama düzeni v2 ile birebir aynı (aynı sahne grupları ve fold'lar), skorlar doğrudan karşılaştırılabilir.
+
+**Çıktılar:** `submission_stage1.csv` (5-fold + dengeli atama) ve `submission.csv` (+ self-training). İkisi ayrı ayrı gönderilip karşılaştırılabilir.
+
+Kaggle'da: Accelerator = GPU T4 x2, Internet = On, `train.csv` dataset olarak eklenmiş olmalı.
 """)
 
 code("""
@@ -45,33 +39,41 @@ from timm.data import Mixup
 from timm.loss import SoftTargetCrossEntropy
 from timm.utils import ModelEmaV3
 from timm.optim import create_optimizer_v2
+from scipy.optimize import linear_sum_assignment
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.preprocessing import normalize
 from sklearn.metrics import f1_score, classification_report, confusion_matrix
 
+T_START = time.time()
 CFG = dict(
-    model='convnext_small.fb_in22k_ft_in1k',
+    model='convnext_base.clip_laion2b_augreg_ft_in12k_in1k_384',
     group_model='convnext_tiny.fb_in22k_ft_in1k',   # sahne grupları v2 ile aynı kalsın diye
-    img_size=(384, 512),     # (H, W) doğal boyutun 1.33 katı; v2: (288, 384)
-    batch_size=32 if torch.cuda.device_count() > 1 else 16,   # 2 GPU'da GPU başına 16
-    epochs=12,               # tek fold denemesinde val F1 ~6. epoch'ta doydu
-    lr=2e-4,                 # en üst katmanın LR'si; alt katmanlar layer_decay ile azalır
-    layer_decay=0.85,      # alt katman LR = lr × 0.85^derinlik (en alt ≈ lr/10)
+    img_size=(384, 512),     # (H, W)
+    batch_size=16,           # 2 GPU'da GPU başına 8
+    epochs=10,
+    lr=1.5e-4,               # en üst katmanın LR'si; alt katmanlar layer_decay ile azalır
+    layer_decay=0.8,
     weight_decay=0.05,
-    drop_path=0.3,           # büyük model -> biraz daha güçlü düzenlileştirme
+    drop_path=0.3,
     mixup_alpha=0.2, cutmix_alpha=1.0, mix_prob=0.6,
-    mix_off_epochs=2,        # son N epoch mixup/cutmix kapalı (temiz verilerle bitir)
+    mix_off_epochs=2,        # son N epoch mixup/cutmix kapalı
     label_smoothing=0.1,
     ema_decay=0.998,
-    n_groups=60,             # sahne (≈kamera) grubu sayısı
-    n_folds=5,
-    folds_to_run=[0, 1, 2, 3, 4],   # 5-fold ensemble; hızlı deneme için [0]
+    n_groups=60, n_folds=5,
+    folds_to_run=[0, 1, 2, 3, 4],
+    # 2. aşama: test üzerinde self-training
+    pseudo=True,
+    pseudo_frac=0.6,         # her sınıfta en emin %60'lık test tahmini eğitime eklenir
+    pseudo_models=2,         # tüm veri + pseudo ile eğitilen model sayısı (farklı seed)
+    pseudo_weight=0.6,       # final olasılık = 0.6 * aşama2 + 0.4 * aşama1
+    time_budget_h=10.5,      # Kaggle 12 saat sınırı; aşırı yaklaşırsa 2. aşama kısaltılır
     seed=42,
     smoke=int(os.environ.get('SMOKE', '0')),
 )
 if CFG['smoke']:
-    CFG.update(img_size=(96, 128), epochs=2, batch_size=8, mix_off_epochs=1, n_groups=10)
+    CFG.update(img_size=(96, 128), epochs=2, batch_size=8, mix_off_epochs=1, n_groups=10, pseudo_models=1,
+               model='convnext_tiny.fb_in22k_ft_in1k')
 
 def seed_all(s):
     random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
@@ -79,9 +81,11 @@ seed_all(CFG['seed'])
 
 DEVICE = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
 USE_AMP = DEVICE == 'cuda'
-NUM_WORKERS = (os.cpu_count() or 2) if DEVICE == 'cuda' else 0   # Mac'te Jupyter içinde worker hata verir
+N_GPU = torch.cuda.device_count() if DEVICE == 'cuda' else 0
+NUM_WORKERS = (os.cpu_count() or 2) if DEVICE == 'cuda' else 0
 OUT = Path('outputs_v3'); OUT.mkdir(exist_ok=True)
-print('device:', DEVICE, '| GPUs:', torch.cuda.device_count(), '| timm', timm.__version__)
+def elapsed_h(): return (time.time() - T_START) / 3600
+print('device:', DEVICE, '| GPUs:', N_GPU, '| timm', timm.__version__)
 """)
 
 md("## 1. Veri")
@@ -101,14 +105,14 @@ assert train_df.path.notna().all() and sub_df.path.notna().all(), 'eksik görün
 CLASSES = sorted(train_df.label.unique()); C = len(CLASSES)
 train_df['y'] = train_df.label.map({c: i for i, c in enumerate(CLASSES)})
 if CFG['smoke']:
-    train_df = train_df.groupby('label').head(12).reset_index(drop=True); sub_df = sub_df.head(16)
+    train_df = train_df.groupby('label').head(12).reset_index(drop=True); sub_df = sub_df.head(36)
 print(len(train_df), 'train |', len(sub_df), 'test |', CLASSES)
 """)
 
 md("""
 ## 2. Sahne grupları (≈ kameralar)
 
-Veride kamera bilgisi yok. Aynı kameradan gelen kareler aynı arka planı paylaştığı için, önceden eğitilmiş modelin **küçük ve bulanıklaştırılmış** görüntülerden çıkardığı özellikleri kümeleyerek yaklaşık kamera grupları oluşturuyoruz. Bulanıklaştırma hayvan detayını azaltıp sahneyi (ufuk, ağaçlar, ışık) öne çıkarır. Bir grubun tamamı ya eğitimde ya doğrulamada olur.
+v2 ile aynı yöntem ve aynı model: küçük, bulanıklaştırılmış görüntülerin özellikleri kümelenir. Bir grubun tamamı ya eğitimde ya doğrulamada olur.
 """)
 code("""
 GROUPS_CSV = OUT / f"groups_{CFG['n_groups']}{'_smoke' if CFG['smoke'] else ''}.csv"
@@ -140,7 +144,9 @@ pd.crosstab(train_df.fold, train_df.label)
 md("## 3. Dataset, augmentation, mixup")
 code("""
 H, W = CFG['img_size']
-MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+_cfg = timm.create_model(CFG['model'], pretrained=False).pretrained_cfg
+MEAN, STD = tuple(_cfg['mean']), tuple(_cfg['std'])   # CLIP modelleri farklı normalizasyon kullanır
+print('mean/std:', MEAN, STD)
 train_tf = T.Compose([
     T.RandomResizedCrop((H, W), scale=(0.5, 1.0), ratio=(1.1, 1.6)),
     T.RandomHorizontalFlip(),
@@ -161,18 +167,35 @@ class ImgDS(Dataset):
 def loader(df, tf, train):
     ys = df.y.values if 'y' in df else None
     return DataLoader(ImgDS(df.path, ys, tf), batch_size=CFG['batch_size'], shuffle=train, drop_last=train,
-                      num_workers=NUM_WORKERS, pin_memory=DEVICE == 'cuda')
+                      num_workers=NUM_WORKERS, pin_memory=DEVICE == 'cuda', persistent_workers=NUM_WORKERS > 0)
 
 def make_mixup():
     return Mixup(mixup_alpha=CFG['mixup_alpha'], cutmix_alpha=CFG['cutmix_alpha'], prob=CFG['mix_prob'],
                  label_smoothing=CFG['label_smoothing'], num_classes=C)
 """)
 
-md("## 4. Eğitim fonksiyonları")
+md("""
+## 4. Dengeli atama
+
+Test setinde her sınıftan eşit sayıda görüntü var. Olasılıklardan, her sınıfa eşit sayıda görüntü düşecek şekilde toplam log-olasılığı en yüksek atamayı (Macar algoritması) buluyoruz. Model yeni kameralarda bir sınıfa kaydığında (ör. v2 testte 328 Grant, 266 impala tahmin etti) bunu düzeltir.
+""")
+code("""
+def balanced_assign(probs, counts=None):
+    n = len(probs)
+    if counts is None:
+        counts = np.full(C, n // C); counts[:n - counts.sum()] += 1
+    cols = np.repeat(np.arange(C), counts)                      # her sınıf için 'koltuk'
+    cost = -np.log(np.clip(probs, 1e-9, 1))[:, cols]
+    r, c = linear_sum_assignment(cost)
+    out = np.empty(n, dtype=int); out[r] = cols[c]
+    return out
+""")
+
+md("## 5. Eğitim fonksiyonları")
 code("""
 def build_model(pretrained=True):
-    return timm.create_model(CFG['model'], pretrained=pretrained and not CFG['smoke'],
-                             num_classes=C, drop_path_rate=CFG['drop_path']).to(DEVICE)
+    return timm.create_model(CFG['model'], pretrained=pretrained, num_classes=C,
+                             drop_path_rate=CFG['drop_path']).to(DEVICE)
 
 @torch.no_grad()
 def predict(model, dl, tta=True):
@@ -185,13 +208,14 @@ def predict(model, dl, tta=True):
         out.append(p.cpu())
     return torch.cat(out).numpy()
 
-def macro_f1(y, probs): return f1_score(y, probs.argmax(1), average='macro')
+def macro_f1(y, pred): return f1_score(y, pred, average='macro')
 
-def train_fold(fold):
-    tr, va = train_df[train_df.fold != fold], train_df[train_df.fold == fold]
-    tr_dl, va_dl = loader(tr, train_tf, True), loader(va, eval_tf, False)
+def train_model(tr, va=None, tag='', seed=0):
+    seed_all(CFG['seed'] + seed)
+    tr_dl = loader(tr, train_tf, True)
+    va_dl = loader(va, eval_tf, False) if va is not None else None
     model = build_model()
-    net = nn.DataParallel(model) if DEVICE == 'cuda' and torch.cuda.device_count() > 1 else model
+    net = nn.DataParallel(model) if N_GPU > 1 else model
     ema = ModelEmaV3(model, decay=CFG['ema_decay'], use_warmup=True)
     opt = create_optimizer_v2(model, 'adamw', lr=CFG['lr'], weight_decay=CFG['weight_decay'],
                               layer_decay=CFG['layer_decay'])
@@ -203,7 +227,7 @@ def train_fold(fold):
     mixup, soft_ce = make_mixup(), SoftTargetCrossEntropy()
     plain_ce = nn.CrossEntropyLoss(label_smoothing=CFG['label_smoothing'])
     scaler = torch.amp.GradScaler('cuda', enabled=USE_AMP)
-    best, hist, step = -1, [], 0
+    best, hist, step, ckpt = -1, [], 0, OUT / f'{tag}.pt'
     for ep in range(CFG['epochs']):
         use_mix = ep < CFG['epochs'] - CFG['mix_off_epochs']
         net.train(); t0, tot, n = time.time(), 0.0, 0
@@ -218,105 +242,117 @@ def train_fold(fold):
             scaler.scale(loss).backward(); scaler.step(opt); scaler.update(); sched.step()
             ema.update(model, step=step); step += 1
             tot += loss.item() * len(x); n += len(x)
-        f1 = macro_f1(va.y.values, predict(ema.module, va_dl, tta=False))
-        hist.append(dict(epoch=ep + 1, loss=tot / n, val_f1=f1))
-        print(f"fold {fold} | epoch {ep+1:2d} | loss {tot/n:.4f} | val macroF1 (EMA) {f1:.4f} | "
-              f"{'mix' if use_mix else 'clean'} | {time.time()-t0:.0f}s", flush=True)
-        if f1 > best:
-            best = f1; torch.save(ema.module.state_dict(), OUT / f'fold{fold}.pt')
-    model.load_state_dict(torch.load(OUT / f'fold{fold}.pt', map_location=DEVICE))
-    va_probs = predict(model, va_dl, tta=True)
+        if va_dl is not None:
+            f1 = macro_f1(va.y.values, predict(ema.module, va_dl, tta=False).argmax(1))
+            hist.append(dict(epoch=ep + 1, loss=tot / n, val_f1=f1))
+            print(f"{tag} | epoch {ep+1:2d} | loss {tot/n:.4f} | val macroF1 (EMA) {f1:.4f} | "
+                  f"{'mix' if use_mix else 'clean'} | {time.time()-t0:.0f}s | toplam {elapsed_h():.2f} sa", flush=True)
+            if f1 > best:
+                best = f1; torch.save(ema.module.state_dict(), ckpt)
+        else:
+            print(f"{tag} | epoch {ep+1:2d} | loss {tot/n:.4f} | {'mix' if use_mix else 'clean'} | "
+                  f"{time.time()-t0:.0f}s | toplam {elapsed_h():.2f} sa", flush=True)
+    if va_dl is None:
+        torch.save(ema.module.state_dict(), ckpt)   # doğrulama yok: son EMA ağırlıkları
+    model.load_state_dict(torch.load(ckpt, map_location=DEVICE))
+    va_probs = predict(model, va_dl, tta=True) if va_dl is not None else None
     te_probs = predict(model, loader(sub_df, eval_tf, False), tta=True)
-    print(f"fold {fold} | en iyi val macroF1 (EMA, TTA): {macro_f1(va.y.values, va_probs):.4f}")
-    return va.index.values, va_probs, te_probs, pd.DataFrame(hist)
+    del net, ema, opt; torch.cuda.empty_cache() if DEVICE == 'cuda' else None
+    return va_probs, te_probs, pd.DataFrame(hist)
 """)
 
-md("## 5. Eğitim")
+md("## 6. Aşama 1: 5-fold eğitim")
 code("""
 oof = np.full((len(train_df), C), np.nan); test_probs, histories = [], {}
 for fold in CFG['folds_to_run']:
-    idx, va_p, te_p, hist = train_fold(fold)
-    oof[idx] = va_p; test_probs.append(te_p); histories[fold] = hist
+    va_mask = train_df.fold == fold
+    va_p, te_p, hist = train_model(train_df[~va_mask], train_df[va_mask], tag=f'fold{fold}')
+    oof[va_mask.values] = va_p; test_probs.append(te_p); histories[fold] = hist
     np.save(OUT / f'test_probs_fold{fold}.npy', te_p)
+    print(f"fold {fold} | en iyi val macroF1 (EMA, TTA): {macro_f1(train_df.y.values[va_mask], va_p.argmax(1)):.4f}")
+np.save(OUT / 'oof_probs.npy', oof)
+stage1 = np.mean(test_probs, axis=0); np.save(OUT / 'test_probs_stage1.npy', stage1)
 """)
 
-md("## 6. Doğrulama analizi (görülmemiş sahne grupları)")
+md("## 7. Doğrulama analizi ve dengeli atamanın etkisi (OOF)")
 code("""
 import matplotlib.pyplot as plt
 mask = ~np.isnan(oof[:, 0])
 y_val, p_val = train_df.y.values[mask], oof[mask]
-print(f"Doğrulama macro F1 ({mask.sum()} görüntü, {len(CFG['folds_to_run'])} fold): {macro_f1(y_val, p_val):.4f}")
-print(classification_report(y_val, p_val.argmax(1), labels=range(C), target_names=CLASSES, digits=3, zero_division=0))
-
-fig, ax = plt.subplots(1, 2, figsize=(13, 4))
-for f, h in histories.items():
-    ax[0].plot(h.epoch, h.loss, label=f'fold {f}'); ax[1].plot(h.epoch, h.val_f1, label=f'fold {f}')
-ax[0].set_title('train loss'); ax[1].set_title('val macro F1 (EMA)'); ax[0].legend(); plt.show()
+f1_argmax = macro_f1(y_val, p_val.argmax(1))
+# Dengeli atama her fold'da ayrı uygulanır (fold'un gerçek sınıf sayılarıyla, testteki bilinen 300'ler gibi)
+bal_pred = np.empty(len(train_df), dtype=int)
+for f in CFG['folds_to_run']:
+    m = mask & (train_df.fold.values == f)
+    bal_pred[m] = balanced_assign(oof[m], np.bincount(train_df.y.values[m], minlength=C))
+f1_bal = macro_f1(y_val, bal_pred[mask])
+print(f"OOF macro F1 | argmax: {f1_argmax:.4f} | dengeli atama: {f1_bal:.4f}  ({mask.sum()} görüntü)")
+USE_BALANCED = f1_bal >= f1_argmax
+print('testte dengeli atama kullanılacak mı:', USE_BALANCED)
+print(classification_report(y_val, (bal_pred[mask] if USE_BALANCED else p_val.argmax(1)),
+                            labels=range(C), target_names=CLASSES, digits=3, zero_division=0))
+if histories and len(next(iter(histories.values()))):
+    fig, ax = plt.subplots(1, 2, figsize=(13, 4))
+    for f, h in histories.items():
+        ax[0].plot(h.epoch, h.loss, label=f'fold {f}'); ax[1].plot(h.epoch, h.val_f1, label=f'fold {f}')
+    ax[0].set_title('train loss'); ax[1].set_title('val macro F1 (EMA)'); ax[0].legend(); plt.show()
 pd.DataFrame(confusion_matrix(y_val, p_val.argmax(1), labels=range(C)), index=CLASSES, columns=CLASSES)
 """)
 
+code("""
+def to_labels(probs):
+    return balanced_assign(probs) if USE_BALANCED else probs.argmax(1)
+
+s1 = sub_df[['id']].copy(); s1['label'] = [CLASSES[i] for i in to_labels(stage1)]
+s1.to_csv('submission_stage1.csv', index=False)
+s1.to_csv('submission.csv', index=False)          # 2. aşama başarısız olursa yine bir submission olsun
+print('aşama 1 test dağılımı (argmax):', dict(zip(CLASSES, np.bincount(stage1.argmax(1), minlength=C))))
+print(s1.label.value_counts().to_dict(), f'| süre {elapsed_h():.2f} sa')
+""")
+
 md("""
-## 7. Sınıf eşiği ayarı (macro F1 için, özellikle Grant ceylanı)
+## 8. Aşama 2: test üzerinde self-training
 
-Model iki ceylan arasında kararsız kaldığında hep aynı tarafa kayabilir. Her sınıfın log-olasılığına küçük bir sabit (bias) ekleyip OOF tahminlerinde macro F1'i en yükselten değerleri arıyoruz.
+Aşama 1'in dengeli tahminlerinden her sınıfta en emin olunan `pseudo_frac` kadarı etiketli veri gibi eğitime eklenir; tüm eğitim verisi + bu görüntülerle `pseudo_models` model eğitilir. Modeller yeni kameraların arka planlarını da görmüş olur. Etiketler tamamen modelden gelir (elle etiketleme yok).
 
-**Overfit kontrolü:** bias'lar 4 fold'un OOF'unda bulunup 5. fold'da ölçülür (iç içe CV). Sadece bu dürüst ölçümde kazanç varsa test tahminine uygulanır.
+Bu aşama OOF ile ölçülemez (test görüntüleri kullanılıyor). Bu yüzden iki dosya da kaydedilir; Kaggle'da ikisini karşılaştırın.
 """)
 code("""
-def tune_bias(logp, y, grid=np.arange(-1.0, 1.01, 0.05), rounds=3):
-    b = np.zeros(C)
-    for _ in range(rounds):
-        for c in range(C):
-            scores = []
-            for v in grid:
-                bb = b.copy(); bb[c] = v
-                scores.append(f1_score(y, (logp + bb).argmax(1), average='macro'))
-            b[c] = grid[int(np.argmax(scores))]
-    return b - b.mean()
+stage2_probs = []
+if CFG['pseudo']:
+    lab = to_labels(stage1); conf = stage1[np.arange(len(stage1)), lab]
+    keep = np.zeros(len(stage1), bool)
+    for c in range(C):
+        idx = np.where(lab == c)[0]
+        keep[idx[np.argsort(-conf[idx])[:int(len(idx) * CFG['pseudo_frac'])]]] = True
+    pseudo_df = sub_df.loc[keep, ['id', 'path']].copy(); pseudo_df['y'] = lab[keep]
+    print('pseudo-label sayısı:', len(pseudo_df), dict(zip(CLASSES, np.bincount(pseudo_df.y, minlength=C))))
+    full = pd.concat([train_df[['id', 'path', 'y']], pseudo_df], ignore_index=True)
+    per_model_h = elapsed_h() / max(1, len(CFG['folds_to_run'])) * len(full) / (0.8 * len(train_df))
+    for k in range(CFG['pseudo_models']):
+        if elapsed_h() + per_model_h > CFG['time_budget_h']:
+            print(f'zaman bütçesi doldu ({elapsed_h():.2f} sa), kalan pseudo modeller atlanıyor'); break
+        _, te_p, _ = train_model(full, None, tag=f'pseudo{k}', seed=100 + k)
+        stage2_probs.append(te_p); np.save(OUT / f'test_probs_pseudo{k}.npy', te_p)
 
-logp_all = np.log(np.clip(oof, 1e-8, 1))
-folds_done = [f for f in CFG['folds_to_run']]
-use_bias, bias = False, np.zeros(C)
-if len(folds_done) >= 2:
-    nested_pred = np.zeros(len(train_df), dtype=int)
-    for f in folds_done:
-        tr_m = mask & (train_df.fold.values != f); te_m = mask & (train_df.fold.values == f)
-        bf = tune_bias(logp_all[tr_m], train_df.y.values[tr_m])
-        nested_pred[te_m] = (logp_all[te_m] + bf).argmax(1)
-    f1_raw = macro_f1(y_val, p_val)
-    f1_nested = f1_score(y_val, nested_pred[mask], average='macro')
-    print(f'OOF macro F1  ayarsız: {f1_raw:.4f} | bias ile (iç içe CV, dürüst): {f1_nested:.4f}')
-    bias = tune_bias(logp_all[mask], y_val)
-    use_bias = f1_nested > f1_raw + 0.002
-    print(pd.Series(bias.round(2), index=CLASSES).to_string())
-    print('test tahminine uygulanacak mı:', use_bias)
-    if use_bias:
-        print(classification_report(y_val, nested_pred[mask], labels=range(C), target_names=CLASSES, digits=3, zero_division=0))
+if stage2_probs:
+    final = CFG['pseudo_weight'] * np.mean(stage2_probs, 0) + (1 - CFG['pseudo_weight']) * stage1
 else:
-    print('bias ayarı için en az 2 fold gerekir; atlandı')
-""")
-
-md("## 8. `submission.csv` (fold ortalaması)")
-code("""
-avg = np.mean(test_probs, axis=0)
-sub = sub_df[['id']].copy()
-sub['label'] = [CLASSES[i] for i in avg.argmax(1)]
-sub.to_csv('submission_raw.csv', index=False)                      # bias'sız yedek
-if use_bias:
-    sub['label'] = [CLASSES[i] for i in (np.log(np.clip(avg, 1e-8, 1)) + bias).argmax(1)]
+    final = stage1
+np.save(OUT / 'test_probs_final.npy', final)
+sub = sub_df[['id']].copy(); sub['label'] = [CLASSES[i] for i in to_labels(final)]
 sub.to_csv('submission.csv', index=False)
-np.save(OUT / 'oof_probs.npy', oof)
-json.dump(dict(cfg=CFG, val_macro_f1=float(macro_f1(y_val, p_val)), bias=bias.tolist(), use_bias=bool(use_bias)),
+print('aşama 1 ile farklı tahmin:', int((sub.label.values != s1.label.values).sum()))
+json.dump(dict(cfg=CFG, oof_f1_argmax=float(f1_argmax), oof_f1_balanced=float(f1_bal),
+               use_balanced=bool(USE_BALANCED), n_pseudo_models=len(stage2_probs), hours=elapsed_h()),
           open(OUT / 'run_info.json', 'w'), indent=1, default=str)
-print('değişen tahmin sayısı (bias):', int((pd.read_csv('submission_raw.csv').label != sub.label).sum()))
-print(sub.label.value_counts()); sub.head()
+print(sub.label.value_counts().to_dict(), f'| toplam süre {elapsed_h():.2f} sa'); sub.head()
 """)
 
 md("""
 ## Sonraki adımlar
-- v2 ile aynı fold'lar kullanıldığı için `outputs_v2/oof_probs.npy` ile bu notebook'un OOF'u ortalanarak v2+v3 ensemble'ı da doğrulanabilir.
-- Kaggle skorunu doğrulama skoruyla karşılaştırın: yakınsa bu doğrulamaya güvenebilirsiniz.
-- Confusion matrix'te en çok karışan sınıflara bakın (büyük ihtimalle iki ceylan türü).
+- `submission_stage1.csv` ve `submission.csv`'yi ayrı ayrı gönderip public skoru karşılaştırın.
+- v2 ile aynı fold'lar kullanıldığı için `outputs_v2/oof_probs.npy` ile bu notebook'un OOF'u ortalanarak v2+v3 ensemble'ı doğrulanabilir.
 """)
 
 nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},

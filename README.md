@@ -15,7 +15,7 @@
 ## Notebook'lar
 - `seng460_wildlife.ipynb` — v1: ConvNeXt-Tiny (ImageNet-1k), 288px, rastgele %15 doğrulama.
 - `seng460_wildlife_v2.ipynb` — v2: sahne grubu bazlı doğrulama (≈ görülmemiş kameralar), ConvNeXt-Tiny ImageNet-22k (timm), doğal 288×384 çözünürlük, Mixup/CutMix + TrivialAugment, drop path, katman bazlı LR, EMA, isteğe bağlı 5-fold ensemble. `tools/make_v2.py` ile üretilir.
-- `seng460_wildlife_v3.ipynb` — v3: v2 ile aynı doğrulama düzeni; ConvNeXt-Small ImageNet-22k, 384×512 çözünürlük, iki GPU (DataParallel), 5-fold. v2 5-fold doğrulama macro F1: 0.877. `tools/make_v3.py` ile üretilir.
+- `seng460_wildlife_v3.ipynb` — v3: ConvNeXt-Base CLIP (LAION-2B) ön eğitimi, 384×512, iki GPU, 5-fold (v2 ile aynı fold'lar), test dağılımına (sınıf başına 300) göre dengeli atama, test üzerinde otomatik self-training. v2: doğrulama 0.877, Kaggle public 0.825. `tools/make_v3.py` ile üretilir.
 
 ## Çalıştırma (Kaggle)
 1. Notebook'u yarışmanın Code sekmesinde içe aktarın.
